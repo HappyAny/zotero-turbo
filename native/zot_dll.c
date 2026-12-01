@@ -672,12 +672,34 @@ static DLEntry *acquire_dl(
     // Build display list completely LOCK-FREE using this worker's private fz_document* + abortable fz_cookie!
     ZotRect bounds = {0};
     int aborted = 0;
+    int has_type3 = 0;
     fz_display_list *dl = zot_build_display_list_ex(
-        wctx, doc, page_index, include_annots, cookie, &bounds, &aborted, err_buf, err_cap
+        wctx, doc, page_index, include_annots, cookie, &bounds, &aborted, &has_type3, err_buf, err_cap
     );
     if (!dl) {
         if (out_aborted) *out_aborted = aborted;
         return NULL;
+    }
+
+    // Type 3 fonts hold a non-owning pointer (font->t3doc) to the worker's private pdf_document*
+    // and get permanently decoupled (t3procs = NULL -> blank glyphs!) when that document is closed
+    // during idle trim or doc-cache eviction, and are unsafe to share across worker threads.
+    // Keep Type 3 display lists thread-local & ephemeral (rendered RGBA bitmaps still cache in pixCache!).
+    if (has_type3) {
+        DLEntry *ne = (DLEntry *)calloc(1, sizeof(DLEntry));
+        if (!ne) {
+            zot_drop_display_list(wctx, dl);
+            if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "out of memory");
+            return NULL;
+        }
+        ne->page_index = page_index;
+        ne->include_annots = include_annots;
+        ne->page_count = page_count;
+        ne->dl = dl;
+        ne->bounds = bounds;
+        ne->refs = 1; // caller-only ephemeral entry, dropped immediately in release_dl while doc stays open
+        ne->in_cache = 0;
+        return ne;
     }
 
     DLEntry *ev_dl = NULL;
@@ -732,6 +754,12 @@ static DLEntry *acquire_dl(
 }
 
 static void release_dl(ZotEngine *eng, fz_context *wctx, DLEntry *dl) {
+    if (!dl) return;
+    // Fast lock-free drop for thread-local ephemeral entries (e.g. Type 3 font pages)
+    if (!dl->in_cache && dl->refs == 1) {
+        drop_dl_unlocked(wctx, dl);
+        return;
+    }
     DLEntry *to_drop_dl = NULL;
     zot_rwlock_wrlock(&eng->cache_lock);
     dl->refs--;

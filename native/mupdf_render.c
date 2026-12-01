@@ -314,7 +314,17 @@ static int name_looks_cjk(const char *name) {
         contains_ci(name, "gbk") || contains_ci(name, "gb18030") ||
         contains_ci(name, "cjk") || contains_ci(name, "--cns1") ||
         contains_ci(name, "--japan1") || contains_ci(name, "--korea1") ||
-        contains_ci(name, "big5")) {
+        contains_ci(name, "big5") || contains_ci(name, "cidfont+") ||
+        contains_ci(name, "arialunicode") || contains_ci(name, "arial unicode") ||
+        strncmp(name, "C2_", 3) == 0 || strncmp(name, "C0_", 3) == 0 ||
+        strncmp(name, "g_d0_f", 6) == 0) {
+        return 1;
+    }
+    // Generic non-embedded TrueType / CAJ / Founder generator names (TT0..TT9, E-BZ/E-HZ/E-HT/E-KT/E-FS)
+    if (name[0] == 'T' && name[1] == 'T' && isdigit((unsigned char)name[2])) {
+        return 1;
+    }
+    if (name[0] == 'E' && name[1] == '-' && isalpha((unsigned char)name[2]) && name[3] != '\0') {
         return 1;
     }
     // Common Chinese foundry prefixes (FangZheng FZ*, HanYi HY*)
@@ -1024,6 +1034,62 @@ void zot_drop_document(fz_context *ctx, fz_document *doc) {
     }
 }
 
+/* Lightweight passthrough wrapper around fz_list_device that detects whether a page
+ * references any PDF Type 3 font (font->t3procs != NULL). Type 3 fonts hold a non-owning
+ * pointer to the worker's private pdf_document* and are decoupled (t3procs = NULL -> blank)
+ * when that document is closed, so pages with Type 3 fonts must never be cached across
+ * threads or past their owning document handle. */
+typedef struct {
+    fz_device super;
+    int *has_type3_out;
+} t3_detect_device;
+
+static inline void t3det_scan_text(fz_context *ctx, t3_detect_device *d, const fz_text *text) {
+    if (!text || !d->has_type3_out || *d->has_type3_out) return;
+    for (const fz_text_span *span = text->head; span; span = span->next) {
+        if (span->font && fz_font_t3_procs(ctx, span->font) != NULL) {
+            *d->has_type3_out = 1;
+            return;
+        }
+    }
+}
+
+static void t3det_fill_text(fz_context *ctx, fz_device *dev, const fz_text *text, fz_matrix ctm, fz_colorspace *cs, const float *color, float alpha, fz_color_params cp) {
+    t3det_scan_text(ctx, (t3_detect_device *)dev, text);
+    fz_fill_text(ctx, dev->passthrough, text, ctm, cs, color, alpha, cp);
+}
+
+static void t3det_stroke_text(fz_context *ctx, fz_device *dev, const fz_text *text, const fz_stroke_state *stroke, fz_matrix ctm, fz_colorspace *cs, const float *color, float alpha, fz_color_params cp) {
+    t3det_scan_text(ctx, (t3_detect_device *)dev, text);
+    fz_stroke_text(ctx, dev->passthrough, text, stroke, ctm, cs, color, alpha, cp);
+}
+
+static void t3det_clip_text(fz_context *ctx, fz_device *dev, const fz_text *text, fz_matrix ctm, fz_rect scissor) {
+    t3det_scan_text(ctx, (t3_detect_device *)dev, text);
+    fz_clip_text(ctx, dev->passthrough, text, ctm, scissor);
+}
+
+static void t3det_clip_stroke_text(fz_context *ctx, fz_device *dev, const fz_text *text, const fz_stroke_state *stroke, fz_matrix ctm, fz_rect scissor) {
+    t3det_scan_text(ctx, (t3_detect_device *)dev, text);
+    fz_clip_stroke_text(ctx, dev->passthrough, text, stroke, ctm, scissor);
+}
+
+static void t3det_ignore_text(fz_context *ctx, fz_device *dev, const fz_text *text, fz_matrix ctm) {
+    t3det_scan_text(ctx, (t3_detect_device *)dev, text);
+    fz_ignore_text(ctx, dev->passthrough, text, ctm);
+}
+
+static fz_device *new_t3_detect_device(fz_context *ctx, fz_device *inner, int *has_type3_out) {
+    t3_detect_device *dev = (t3_detect_device *)fz_new_passthrough_device_of_size(ctx, inner, sizeof(t3_detect_device));
+    dev->has_type3_out = has_type3_out;
+    dev->super.fill_text = t3det_fill_text;
+    dev->super.stroke_text = t3det_stroke_text;
+    dev->super.clip_text = t3det_clip_text;
+    dev->super.clip_stroke_text = t3det_clip_stroke_text;
+    dev->super.ignore_text = t3det_ignore_text;
+    return (fz_device *)dev;
+}
+
 fz_display_list *zot_build_display_list_ex(
     fz_context *ctx,
     fz_document *doc,
@@ -1032,10 +1098,12 @@ fz_display_list *zot_build_display_list_ex(
     fz_cookie *cookie,
     ZotRect *out_bounds,
     int *out_aborted,
+    int *out_has_type3,
     char *err_buf,
     int err_cap
 ) {
     if (out_aborted) *out_aborted = 0;
+    if (out_has_type3) *out_has_type3 = 0;
     if (cookie && cookie->abort) {
         if (out_aborted) *out_aborted = 1;
         return NULL;
@@ -1043,11 +1111,15 @@ fz_display_list *zot_build_display_list_ex(
 
     fz_page *page = NULL;
     fz_display_list *dl = NULL;
+    fz_device *list_dev = NULL;
     fz_device *dev = NULL;
+    int has_type3 = 0;
 
     fz_var(page);
     fz_var(dl);
+    fz_var(list_dev);
     fz_var(dev);
+    fz_var(has_type3);
 
     fz_try(ctx) {
         page = fz_load_page(ctx, doc, page_index);
@@ -1059,7 +1131,8 @@ fz_display_list *zot_build_display_list_ex(
             out_bounds->y1 = bounds.y1;
         }
         dl = fz_new_display_list(ctx, bounds);
-        dev = fz_new_list_device(ctx, dl);
+        list_dev = fz_new_list_device(ctx, dl);
+        dev = out_has_type3 ? new_t3_detect_device(ctx, list_dev, &has_type3) : fz_keep_device(ctx, list_dev);
         if (include_annots) {
             fz_run_page(ctx, page, dev, fz_identity, cookie);
         } else {
@@ -1070,10 +1143,13 @@ fz_display_list *zot_build_display_list_ex(
             fz_drop_display_list(ctx, dl);
             dl = NULL;
             if (out_aborted) *out_aborted = 1;
+        } else if (out_has_type3) {
+            *out_has_type3 = has_type3;
         }
     }
     fz_always(ctx) {
         fz_drop_device(ctx, dev);
+        fz_drop_device(ctx, list_dev);
         fz_drop_page(ctx, page);
     }
     fz_catch(ctx) {
@@ -1097,7 +1173,7 @@ fz_display_list *zot_build_display_list(
     char *err_buf,
     int err_cap
 ) {
-    return zot_build_display_list_ex(ctx, doc, page_index, include_annots, NULL, out_bounds, NULL, err_buf, err_cap);
+    return zot_build_display_list_ex(ctx, doc, page_index, include_annots, NULL, out_bounds, NULL, NULL, err_buf, err_cap);
 }
 
 void zot_drop_display_list(fz_context *ctx, fz_display_list *dl) {

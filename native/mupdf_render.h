@@ -37,6 +37,8 @@ void zot_drop_document(fz_context *ctx, fz_document *doc);
 
 // Record a page into an immutable fz_display_list (can be replayed concurrently on cloned contexts).
 // Supports optional fz_cookie for instant mid-parse cancellation (sets *out_aborted = 1 if aborted).
+// Sets *out_has_type3 = 1 when the page uses any PDF Type 3 font (whose t3doc/t3procs are tied to
+// the owning fz_document and decoupled on document close, so the display list must stay thread-local).
 fz_display_list *zot_build_display_list_ex(
     fz_context *ctx,
     fz_document *doc,
@@ -45,6 +47,7 @@ fz_display_list *zot_build_display_list_ex(
     fz_cookie *cookie,
     ZotRect *out_bounds,
     int *out_aborted,
+    int *out_has_type3,
     char *err_buf,
     int err_cap
 );

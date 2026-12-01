@@ -142,14 +142,43 @@ static int write_cjk_and_mask_pdf_utf8(const char *utf8_path) {
     const char *mask_stream =
         "1 1 1 rg 100 300 300 200 re f\n";
 
-    long offsets[15] = {0};
+    // Page 3: PDF Type 3 font + CIDFont+F1 Identity-H + ToUnicode
+    // Tests both Type 3 cross-worker survival after owner worker closes doc (worker_trim + soft trim)
+    // and generic Microsoft Print to PDF / Edge non-embedded CIDFont+F1 fallback!
+    const char *p3_stream =
+        "0 g\n"
+        "BT /FT3 48 Tf 100 680 Td (A) Tj ET\n"
+        "BT /FCID 36 Tf 100 540 Td <00010002> Tj ET\n";
+    const char *t3_glyph_a =
+        "1000 0 0 0 800 800 d1\n"
+        "100 100 600 600 re f\n";
+    const char *tounicode_stream =
+        "/CIDInit /ProcSet findresource begin\n"
+        "12 dict begin\n"
+        "begincmap\n"
+        "/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n"
+        "/CMapName /Adobe-Identity-UCS def\n"
+        "/CMapType 2 def\n"
+        "1 begincodespacerange\n"
+        "<0000> <FFFF>\n"
+        "endcodespacerange\n"
+        "2 beginbfchar\n"
+        "<0001> <4E2D>\n"
+        "<0002> <6587>\n"
+        "endbfchar\n"
+        "endcmap\n"
+        "CMapName currentdict /CMap defineresource pop\n"
+        "end\n"
+        "end\n";
+
+    long offsets[23] = {0};
     fprintf(fp, "%%PDF-1.4\n%%\xE2\xE3\xCF\xD3\n");
 
     offsets[1] = ftell(fp);
     fprintf(fp, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
     offsets[2] = ftell(fp);
-    fprintf(fp, "2 0 obj\n<< /Type /Pages /Kids [3 0 R 11 0 R] /Count 2 >>\nendobj\n");
+    fprintf(fp, "2 0 obj\n<< /Type /Pages /Kids [3 0 R 11 0 R 15 0 R] /Count 3 >>\nendobj\n");
 
     offsets[3] = ftell(fp);
     fprintf(fp,
@@ -211,13 +240,48 @@ static int write_cjk_and_mask_pdf_utf8(const char *utf8_path) {
             "   /Length %zu >>\nstream\n%sendstream\nendobj\n",
             strlen(mask_stream), mask_stream);
 
+    offsets[15] = ftell(fp);
+    fprintf(fp,
+            "15 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842]\n"
+            "   /Resources << /Font << /FT3 17 0 R /FCID 20 0 R >> >>\n"
+            "   /Contents 16 0 R >>\nendobj\n");
+
+    offsets[16] = ftell(fp);
+    fprintf(fp, "16 0 obj\n<< /Length %zu >>\nstream\n%sendstream\nendobj\n", strlen(p3_stream), p3_stream);
+
+    offsets[17] = ftell(fp);
+    fprintf(fp,
+            "17 0 obj\n<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000]\n"
+            "   /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /A 18 0 R >>\n"
+            "   /Encoding 19 0 R /FirstChar 65 /LastChar 65 /Widths [1000] >>\nendobj\n");
+
+    offsets[18] = ftell(fp);
+    fprintf(fp, "18 0 obj\n<< /Length %zu >>\nstream\n%sendstream\nendobj\n", strlen(t3_glyph_a), t3_glyph_a);
+
+    offsets[19] = ftell(fp);
+    fprintf(fp, "19 0 obj\n<< /Type /Encoding /Differences [65 /A] >>\nendobj\n");
+
+    offsets[20] = ftell(fp);
+    fprintf(fp,
+            "20 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /CIDFont+F1\n"
+            "   /Encoding /Identity-H /ToUnicode 22 0 R /DescendantFonts [21 0 R] >>\nendobj\n");
+
+    offsets[21] = ftell(fp);
+    fprintf(fp,
+            "21 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /CIDFont+F1\n"
+            "   /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>\n"
+            "   /FontDescriptor 10 0 R /DW 1000 >>\nendobj\n");
+
+    offsets[22] = ftell(fp);
+    fprintf(fp, "22 0 obj\n<< /Length %zu >>\nstream\n%sendstream\nendobj\n", strlen(tounicode_stream), tounicode_stream);
+
     long xref_pos = ftell(fp);
-    fprintf(fp, "xref\n0 15\n");
+    fprintf(fp, "xref\n0 23\n");
     fprintf(fp, "0000000000 65535 f \n");
-    for (int id = 1; id <= 14; id++) {
+    for (int id = 1; id <= 22; id++) {
         fprintf(fp, "%010ld 00000 n \n", offsets[id]);
     }
-    fprintf(fp, "trailer\n<< /Size 15 /Root 1 0 R >>\nstartxref\n%ld\n%%%%EOF\n", xref_pos);
+    fprintf(fp, "trailer\n<< /Size 23 /Root 1 0 R >>\nstartxref\n%ld\n%%%%EOF\n", xref_pos);
 
     fclose(fp);
     return 1;
@@ -418,6 +482,7 @@ int main(void) {
     int cjk_written = write_cjk_and_mask_pdf_utf8(cjk_path);
     int cjk_ok = 0;
     int mask_ok = 0;
+    int type3_ok = 0;
     if (cjk_written) {
         int cw = 595, ch = 842;
         int rc_cjk = zot_dll_render_rgba(eng, w, 9, cjk_path, "", 0, cw, ch,
@@ -443,6 +508,33 @@ int main(void) {
         mask_ok = (rc_mask == 0 && rgba[0] == 0x1E && rgba[mid] >= 0xD8 && rgba[mid + 1] >= 0xD8 && rgba[mid + 2] >= 0xD8);
         printf("Dark-mode SoftMask preservation (invertImages=0): rc=%d, bg=0x%02X, masked_fg=0x%02X, ok=%d, err=%s\n",
                rc_mask, rgba[0], rgba[mid], mask_ok, err);
+
+        // Page 3: Type 3 font + CIDFont+F1 Identity-H + ToUnicode across worker doc close + soft trim!
+        // Regression for EWD539_ZH.pdf: Type 3 font must NEVER lose glyphs after w1 closes doc or soft trim runs.
+        int rc_t3_1 = zot_dll_render_rgba(eng, w, 11, cjk_path, "", 2, cw, ch,
+                                          1.0f, 0, 0, 1.0f, 0, 0, 1, 8, 0, 0, 0, 0,
+                                          rgba, stats, err, sizeof(err));
+        int t3_px1 = (rc_t3_1 == 0) ? count_dark_pixels_in_rect(rgba, cw, ch, 90, 110, 180, 180) : 0;
+        int cid_px1 = (rc_t3_1 == 0) ? count_dark_pixels_in_rect(rgba, cw, ch, 90, 260, 260, 330) : 0;
+        zot_dll_worker_trim(w);
+        zot_dll_engine_trim(eng, 0);
+        void *w2 = zot_dll_worker_create(eng);
+        int t3_px2 = 0;
+        int rc_t3_2 = -1;
+        if (w2) {
+            rc_t3_2 = zot_dll_render_rgba(eng, w2, 12, cjk_path, "", 2, cw, ch,
+                                          1.0f, 0, 0, 1.0f, 0, 0, 1, 8, 0, 0, 0, 0,
+                                          rgba, stats, err, sizeof(err));
+            t3_px2 = (rc_t3_2 == 0) ? count_dark_pixels_in_rect(rgba, cw, ch, 90, 110, 180, 180) : 0;
+            zot_dll_worker_destroy(w2);
+        }
+#if defined(_WIN32) || defined(__APPLE__)
+        type3_ok = (rc_t3_1 == 0 && rc_t3_2 == 0 && t3_px1 > 400 && t3_px2 == t3_px1 && cid_px1 > 120);
+#else
+        type3_ok = (rc_t3_1 == 0 && rc_t3_2 == 0 && t3_px1 > 400 && t3_px2 == t3_px1);
+#endif
+        printf("Type 3 survival after worker_trim+soft_trim & CIDFont+F1: rc1=%d, rc2=%d, t3=%d->%d, cidF1=%d, ok=%d, err=%s\n",
+               rc_t3_1, rc_t3_2, t3_px1, t3_px2, cid_px1, type3_ok, err);
 
         zot_dll_engine_evict_path(eng, cjk_path);
         zot_dll_worker_trim(w);
@@ -472,6 +564,6 @@ int main(void) {
     if (!del_cn_ok) delete_utf8_file(cn_path);
 
     return (rc1 == 0 && px1 && tier2_ok && tier3_ok && px3 && rc4 == 0 && px4 &&
-            dark1_bg_ok && dark0_bg_ok && rc5 == 0 && px5 && cjk_ok && mask_ok &&
+            dark1_bg_ok && dark0_bg_ok && rc5 == 0 && px5 && cjk_ok && mask_ok && type3_ok &&
             rc6 == 0 && px6 && del_cn_ok && par_ok) ? 0 : 1;
 }

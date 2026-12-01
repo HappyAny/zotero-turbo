@@ -40,7 +40,7 @@ console.log("=== [Check 1] Syntax, Manifest, XHTML & Binary checks ===");
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "manifest.json"), "utf8"));
   assert.equal(manifest.applications.zotero.id, "zotero-turbo@happyany.github.io");
-  assert.equal(manifest.version, "0.15.1");
+  assert.equal(manifest.version, "0.15.2");
   const bootSrc = fs.readFileSync(path.join(PLUGIN_DIR, "bootstrap.js"), "utf8");
   assert.ok(
     bootSrc.indexOf("await Zotero.initializationPromise;") < bootSrc.indexOf("const startupAt = Date.now();"),
@@ -91,7 +91,7 @@ console.log("=== [Check 1] Syntax, Manifest, XHTML & Binary checks ===");
   assert.ok(nativeWorkerSrc.includes("zot_turbo_pdf_has_annots"), "native-worker.js must declare zot_turbo_pdf_has_annots");
   assert.ok(nativeWorkerSrc.includes("zot_turbo_os_trim_memory"), "native-worker.js must declare zot_turbo_os_trim_memory");
   assert.ok(fs.existsSync(path.join(PLUGIN_DIR, "bin/zotero-turbo-native-win-x64.dll")), "Missing compiled Win x64 DLL");
-  console.log(`  PASS: ${jsFiles.length} JS files parsed, manifest v0.15.1 + XUL menulist + unified DLL verified`);
+  console.log(`  PASS: ${jsFiles.length} JS files parsed, manifest v0.15.2 + XUL menulist + unified DLL verified`);
 }
 
 console.log("=== [Check 2] Cross-platform ABI binary routing ===");
@@ -3509,4 +3509,19 @@ console.log("=== [Check 25] v0.15.1: MuPDF System Font Hooks, SoftMask Theme Saf
   console.log("  PASS: MuPDF system font loader hooks, SoftMask theme preservation, safe canvasWrapper containment & PDFDetailView guard verified");
 }
 
-console.log("\n[ALL 25 VERIFICATION SUITES PASSED]");
+console.log("=== [Check 26] v0.15.2: Type 3 Font Thread-Local Ephemeral DL Guard & CIDFont+F* Fallback ===");
+{
+  const mupdfRenderSrc = fs.readFileSync(path.join(ROOT, "native/mupdf_render.c"), "utf8");
+  const zotDllSrc = fs.readFileSync(path.join(ROOT, "native/zot_dll.c"), "utf8");
+  const testDllSrc = fs.readFileSync(path.join(ROOT, "native/test_dll.c"), "utf8");
+
+  assert.ok(mupdfRenderSrc.includes("new_t3_detect_device"), "mupdf_render.c must wrap list_device with t3_detect_device");
+  assert.ok(mupdfRenderSrc.includes("fz_font_t3_procs"), "t3_detect_device must inspect fz_font_t3_procs(ctx, span->font)");
+  assert.ok(mupdfRenderSrc.includes("cidfont+"), "name_looks_cjk must match Microsoft Print to PDF / Edge CIDFont+F* names");
+  assert.ok(zotDllSrc.includes("if (has_type3)"), "acquire_dl must keep Type 3 display lists thread-local and out of shared eng->dls");
+  assert.ok(zotDllSrc.includes("ne->in_cache = 0;"), "Type 3 DLEntry must be ephemeral (in_cache = 0)");
+  assert.ok(testDllSrc.includes("/Subtype /Type3") && testDllSrc.includes("CIDFont+F1"), "test_dll.c must include Type 3 survival & CIDFont+F1 regression tests");
+  console.log("  PASS: Type 3 font decoupling guard (t3_detect_device + ephemeral DL) & CIDFont+F* fallback verified");
+}
+
+console.log("\n[ALL 26 VERIFICATION SUITES PASSED]");
