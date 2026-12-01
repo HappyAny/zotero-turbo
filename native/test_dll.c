@@ -92,6 +92,137 @@ static int delete_utf8_file(const char *utf8_path) {
 #endif
 }
 
+static int count_dark_pixels_in_rect(
+    const unsigned char *rgba,
+    int width,
+    int height,
+    int x0,
+    int y0,
+    int x1,
+    int y1
+) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > width) x1 = width;
+    if (y1 > height) y1 = height;
+    int dark = 0;
+    for (int y = y0; y < y1; y++) {
+        for (int x = x0; x < x1; x++) {
+            size_t idx = ((size_t)y * (size_t)width + (size_t)x) * 4;
+            if (rgba[idx] < 200 || rgba[idx + 1] < 200 || rgba[idx + 2] < 200) {
+                dark++;
+            }
+        }
+    }
+    return dark;
+}
+
+static int write_cjk_and_mask_pdf_utf8(const char *utf8_path) {
+#ifdef _WIN32
+    wchar_t wpath[MAX_PATH * 2];
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wpath, (int)(sizeof(wpath) / sizeof(wpath[0]))) <= 0) {
+        return 0;
+    }
+    FILE *fp = _wfopen(wpath, L"wb");
+#else
+    FILE *fp = fopen(utf8_path, "wb");
+#endif
+    if (!fp) return 0;
+
+    // Page 1: Latin Base14 "(3)" + non-embedded Adobe-GB1 STSong-Light (UniGB-UTF16-H) + SimHei (GBK-EUC-H)
+    const char *p1_stream =
+        "0 g\n"
+        "BT /F1 36 Tf 50 720 Td ((3)) Tj ET\n"
+        "BT /F2 36 Tf 180 720 Td <4E2D65876D4B8BD55B574F53> Tj ET\n"
+        "BT /F3 36 Tf 180 560 Td <BADACCE5B2E2CAD4> Tj ET\n";
+
+    // Page 2: Luminosity SoftMask (white=opaque mask) over black rectangle (tests dark-mode mask_depth fix!)
+    const char *p2_stream =
+        "q /GS1 gs 0 0 0 rg 100 300 300 200 re f Q\n";
+    const char *mask_stream =
+        "1 1 1 rg 100 300 300 200 re f\n";
+
+    long offsets[15] = {0};
+    fprintf(fp, "%%PDF-1.4\n%%\xE2\xE3\xCF\xD3\n");
+
+    offsets[1] = ftell(fp);
+    fprintf(fp, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    offsets[2] = ftell(fp);
+    fprintf(fp, "2 0 obj\n<< /Type /Pages /Kids [3 0 R 11 0 R] /Count 2 >>\nendobj\n");
+
+    offsets[3] = ftell(fp);
+    fprintf(fp,
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842]\n"
+            "   /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 8 0 R >> >>\n"
+            "   /Contents 4 0 R >>\nendobj\n");
+
+    offsets[4] = ftell(fp);
+    fprintf(fp, "4 0 obj\n<< /Length %zu >>\nstream\n%sendstream\nendobj\n", strlen(p1_stream), p1_stream);
+
+    offsets[5] = ftell(fp);
+    fprintf(fp, "5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>\nendobj\n");
+
+    offsets[6] = ftell(fp);
+    fprintf(fp,
+            "6 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /STSong-Light\n"
+            "   /Encoding /UniGB-UTF16-H /DescendantFonts [7 0 R] >>\nendobj\n");
+
+    offsets[7] = ftell(fp);
+    fprintf(fp,
+            "7 0 obj\n<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light\n"
+            "   /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >>\n"
+            "   /FontDescriptor 10 0 R /DW 1000 >>\nendobj\n");
+
+    offsets[8] = ftell(fp);
+    fprintf(fp,
+            "8 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /SimHei\n"
+            "   /Encoding /GBK-EUC-H /DescendantFonts [9 0 R] >>\nendobj\n");
+
+    offsets[9] = ftell(fp);
+    fprintf(fp,
+            "9 0 obj\n<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SimHei\n"
+            "   /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 4 >>\n"
+            "   /FontDescriptor 10 0 R /DW 1000 >>\nendobj\n");
+
+    offsets[10] = ftell(fp);
+    fprintf(fp,
+            "10 0 obj\n<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6\n"
+            "   /FontBBox [-250 -250 1000 1000] /ItalicAngle 0 /Ascent 880 /Descent -120\n"
+            "   /CapHeight 700 /StemV 80 >>\nendobj\n");
+
+    offsets[11] = ftell(fp);
+    fprintf(fp,
+            "11 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842]\n"
+            "   /Resources << /ExtGState << /GS1 13 0 R >> >>\n"
+            "   /Contents 12 0 R >>\nendobj\n");
+
+    offsets[12] = ftell(fp);
+    fprintf(fp, "12 0 obj\n<< /Length %zu >>\nstream\n%sendstream\nendobj\n", strlen(p2_stream), p2_stream);
+
+    offsets[13] = ftell(fp);
+    fprintf(fp,
+            "13 0 obj\n<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 14 0 R >> >>\nendobj\n");
+
+    offsets[14] = ftell(fp);
+    fprintf(fp,
+            "14 0 obj\n<< /Type /XObject /Subtype /Form /BBox [0 0 595 842]\n"
+            "   /Group << /Type /Group /S /Transparency /CS /DeviceRGB >>\n"
+            "   /Length %zu >>\nstream\n%sendstream\nendobj\n",
+            strlen(mask_stream), mask_stream);
+
+    long xref_pos = ftell(fp);
+    fprintf(fp, "xref\n0 15\n");
+    fprintf(fp, "0000000000 65535 f \n");
+    for (int id = 1; id <= 14; id++) {
+        fprintf(fp, "%010ld 00000 n \n", offsets[id]);
+    }
+    fprintf(fp, "trailer\n<< /Size 15 /Root 1 0 R >>\nstartxref\n%ld\n%%%%EOF\n", xref_pos);
+
+    fclose(fp);
+    return 1;
+}
+
 static int has_non_white_pixels(const unsigned char *rgba, int width, int height) {
     size_t n = (size_t)width * (size_t)height;
     for (size_t i = 0; i < n; i += 7) {
@@ -281,6 +412,44 @@ int main(void) {
     printf("Native thumbnail (240w): rc=%d, px=%d, ms=%.2f, dims=%.0fx%.0f, aspect=%.3f, err=%s\n",
            rc5, px5, tstats[0], tstats[1], tstats[2], tstats[3], err);
 
+    // Test non-embedded CJK CIDFonts (STSong-Light UniGB-UTF16-H + SimHei GBK-EUC-H) & dark-mode SoftMask preservation
+    char cjk_path[1280];
+    snprintf(cjk_path, sizeof(cjk_path), "%szot_mupdf_cjk_mask_%lu.pdf", temp_utf8, pid_num);
+    int cjk_written = write_cjk_and_mask_pdf_utf8(cjk_path);
+    int cjk_ok = 0;
+    int mask_ok = 0;
+    if (cjk_written) {
+        int cw = 595, ch = 842;
+        int rc_cjk = zot_dll_render_rgba(eng, w, 9, cjk_path, "", 0, cw, ch,
+                                         1.0f, 0, 0, 1.0f, 0, 0, 1, 8, 0, 0, 0, 0,
+                                         rgba, stats, err, sizeof(err));
+        int latin_px = (rc_cjk == 0) ? count_dark_pixels_in_rect(rgba, cw, ch, 40, 70, 140, 150) : 0;
+        int song_px  = (rc_cjk == 0) ? count_dark_pixels_in_rect(rgba, cw, ch, 170, 70, 520, 150) : 0;
+        int hei_px   = (rc_cjk == 0) ? count_dark_pixels_in_rect(rgba, cw, ch, 170, 230, 520, 310) : 0;
+#if defined(_WIN32) || defined(__APPLE__)
+        cjk_ok = (rc_cjk == 0 && latin_px > 20 && song_px > 200 && hei_px > 200);
+#else
+        cjk_ok = (rc_cjk == 0 && latin_px > 20);
+#endif
+        printf("Non-embedded CJK CIDFonts (STSong-Light + SimHei): rc=%d, latin=%d, song=%d, hei=%d, ok=%d, ms=%.2f, err=%s\n",
+               rc_cjk, latin_px, song_px, hei_px, cjk_ok, stats[0], err);
+
+        // Page 2: dark-mode device theme (invertImages=0) with white Luminosity SoftMask over black rect
+        // Center of rect [100..400, pdf_y 300..500] => canvas x=250, y=842-400=442
+        int rc_mask = zot_dll_render_rgba(eng, w, 10, cjk_path, "", 1, cw, ch,
+                                          1.0f, 0, 0, 1.0f, 0, 0, 1, 8, 1, 0x1E1E1E, 0xE5E5E5, 0,
+                                          rgba, stats, err, sizeof(err));
+        size_t mid = ((size_t)442 * (size_t)cw + (size_t)250) * 4;
+        mask_ok = (rc_mask == 0 && rgba[0] == 0x1E && rgba[mid] >= 0xD8 && rgba[mid + 1] >= 0xD8 && rgba[mid + 2] >= 0xD8);
+        printf("Dark-mode SoftMask preservation (invertImages=0): rc=%d, bg=0x%02X, masked_fg=0x%02X, ok=%d, err=%s\n",
+               rc_mask, rgba[0], rgba[mid], mask_ok, err);
+
+        zot_dll_engine_evict_path(eng, cjk_path);
+        zot_dll_worker_trim(w);
+        TEST_SLEEP_MS(30);
+        delete_utf8_file(cjk_path);
+    }
+
     // Test per-path eviction + worker trim + soft/aggressive memory trim
     zot_dll_engine_evict_path(eng, cn_path);
     zot_dll_worker_trim(w);
@@ -303,5 +472,6 @@ int main(void) {
     if (!del_cn_ok) delete_utf8_file(cn_path);
 
     return (rc1 == 0 && px1 && tier2_ok && tier3_ok && px3 && rc4 == 0 && px4 &&
-            dark1_bg_ok && dark0_bg_ok && rc5 == 0 && px5 && rc6 == 0 && px6 && del_cn_ok && par_ok) ? 0 : 1;
+            dark1_bg_ok && dark0_bg_ok && rc5 == 0 && px5 && cjk_ok && mask_ok &&
+            rc6 == 0 && px6 && del_cn_ok && par_ok) ? 0 : 1;
 }

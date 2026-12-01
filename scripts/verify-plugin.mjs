@@ -40,7 +40,7 @@ console.log("=== [Check 1] Syntax, Manifest, XHTML & Binary checks ===");
   }
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, "manifest.json"), "utf8"));
   assert.equal(manifest.applications.zotero.id, "zotero-turbo@happyany.github.io");
-  assert.equal(manifest.version, "0.15.0");
+  assert.equal(manifest.version, "0.15.1");
   const bootSrc = fs.readFileSync(path.join(PLUGIN_DIR, "bootstrap.js"), "utf8");
   assert.ok(
     bootSrc.indexOf("await Zotero.initializationPromise;") < bootSrc.indexOf("const startupAt = Date.now();"),
@@ -91,7 +91,7 @@ console.log("=== [Check 1] Syntax, Manifest, XHTML & Binary checks ===");
   assert.ok(nativeWorkerSrc.includes("zot_turbo_pdf_has_annots"), "native-worker.js must declare zot_turbo_pdf_has_annots");
   assert.ok(nativeWorkerSrc.includes("zot_turbo_os_trim_memory"), "native-worker.js must declare zot_turbo_os_trim_memory");
   assert.ok(fs.existsSync(path.join(PLUGIN_DIR, "bin/zotero-turbo-native-win-x64.dll")), "Missing compiled Win x64 DLL");
-  console.log(`  PASS: ${jsFiles.length} JS files parsed, manifest v0.15.0 + XUL menulist + unified DLL verified`);
+  console.log(`  PASS: ${jsFiles.length} JS files parsed, manifest v0.15.1 + XUL menulist + unified DLL verified`);
 }
 
 console.log("=== [Check 2] Cross-platform ABI binary routing ===");
@@ -3422,4 +3422,91 @@ console.log("=== [Check 24] v0.15.0: Zoom Fast Tier, Scroll-Idle getProcessedDat
   console.log("  PASS: Zoom fast tier, scroll-idle getProcessedData, dual-tree overscan + CSS containment, 16ms thumbnail coalescing & capsule adaptive telemetry verified");
 }
 
-console.log("\n[ALL 24 VERIFICATION SUITES PASSED]");
+console.log("=== [Check 25] v0.15.1: MuPDF System Font Hooks, SoftMask Theme Safety & PDFDetailView Tile Guard ===");
+{
+  const mupdfRenderSrc = fs.readFileSync(path.join(ROOT, "native/mupdf_render.c"), "utf8");
+  assert.ok(mupdfRenderSrc.includes("fz_install_load_system_font_funcs"), "mupdf_render.c must install MuPDF system font loading hooks");
+  assert.ok(mupdfRenderSrc.includes("zot_load_system_cjk_font"), "mupdf_render.c must define CJK system font hook");
+  assert.ok(mupdfRenderSrc.includes("zot_load_system_font"), "mupdf_render.c must define named system font hook");
+  assert.ok(mupdfRenderSrc.includes("zot_load_system_fallback_font"), "mupdf_render.c must define Unicode fallback font hook");
+  assert.ok(mupdfRenderSrc.includes("CreateCompatibleDC(NULL)"), "Windows GDI font lookup must use GDI32 CreateCompatibleDC(NULL)");
+  assert.ok(!/\bGetDC\s*\(/.test(mupdfRenderSrc), "mupdf_render.c must not call USER32 GetDC()");
+  assert.ok(mupdfRenderSrc.includes("mask_depth"), "theme_filter_device must track mask_depth to preserve PDF SoftMasks in dark/sepia mode");
+  assert.ok(mupdfRenderSrc.includes("theme->bg[0] == 255") && mupdfRenderSrc.includes("theme->fg[0] == 0"), "Identity light theme must bypass theme remapping");
+
+  const pagePatchSrc = fs.readFileSync(path.join(PLUGIN_DIR, "src/page-patch.js"), "utf8");
+  assert.ok(!pagePatchSrc.includes(".canvasWrapper { contain: strict; }"), ".canvasWrapper must avoid contain: strict (size containment)");
+  assert.ok(pagePatchSrc.includes(".canvasWrapper { contain: layout style paint; }"), ".canvasWrapper must use safe contain: layout style paint");
+  assert.ok(pagePatchSrc.includes("isDetailTile"), "page-patch.js must detect PDFDetailView zoomed tiles");
+
+  // Live VM verification: top-left PDFDetailView tile (transform[4]==0, transform[5]==0, className="detailView")
+  // must NEVER be downscaled by Adaptive HiDPI / maxPageMegapixels!
+  const sentReqs = [];
+  class MockDetailPage {
+    constructor() { this.pageNumber = 1; this._pageIndex = 0; }
+    getViewport() { return { width: 595, height: 842, transform: [1, 0, 0, -1, 0, 842] }; }
+    render() { return { promise: Promise.resolve() }; }
+  }
+  const detailPage = new MockDetailPage();
+  const detailCtx = vm.createContext({
+    setTimeout,
+    clearTimeout,
+    performance: { now: () => Date.now() },
+    Date,
+    Uint8ClampedArray,
+    ImageData: class { constructor(d, w, h) { this.data = d; this.width = w; this.height = h; } },
+    document: {
+      head: { appendChild() {} },
+      getElementById: () => null,
+      createElement: () => ({ id: "", textContent: "", remove() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    window: null,
+  });
+  detailCtx.window = detailCtx;
+  detailCtx.__zotMuPDFBridge = {
+    isEnabled: () => true,
+    getConfig: () => ({ adaptiveHiDPI: true, maxPageMegapixels: 3.6, aaLevel: 8, renderThumbnails: true }),
+    setPassword() {},
+    cancelRequest() {},
+    reportFallback() {},
+    reportAdaptiveEvent() {},
+    reportMuPDFPaint() {},
+    reportTextLayerTiming() {},
+    reportPdfJsTiming() {},
+    renderPage(payloadJSON, _canvas, _ctx, _isCancelled, onPainted) {
+      sentReqs.push(JSON.parse(payloadJSON));
+      onPainted(2, "skia", 0);
+    },
+  };
+  detailCtx.PDFViewerApplication = {
+    open: async () => {},
+    pdfDocument: { getPage: async () => detailPage },
+    pdfViewer: { container: null, currentPageNumber: 1, _pages: [{ id: 1, pdfPage: detailPage }] },
+    eventBus: { on() {}, off() {} },
+  };
+  loadScriptInContext("src/page-patch.js", detailCtx);
+  const detailCanvas = {
+    width: 2400,
+    height: 3000,
+    style: { width: "50%", height: "50%", top: "0%", left: "0%" },
+    classList: { contains: (c) => c === "detailView" },
+  };
+  await detailPage.render({
+    canvas: detailCanvas,
+    viewport: { width: 1200, height: 1500, transform: [2, 0, 0, -2, 0, 1500] },
+    transform: [2, 0, 0, 2, 0, 0],
+    operationsFilter: () => true,
+  }).promise;
+  assert.equal(sentReqs.length, 1);
+  assert.equal(detailCanvas.width, 2400, "Top-left PDFDetailView tile must NEVER be resized down by Adaptive HiDPI");
+  assert.equal(detailCanvas.height, 3000, "Top-left PDFDetailView tile height must remain native");
+  assert.equal(sentReqs[0].width, 2400);
+  assert.equal(detailCanvas._zotAdaptiveSpec, undefined, "PDFDetailView tile must not attach main-page adaptive metadata");
+  detailCtx.__zotMuPDFControl.uninstall();
+
+  console.log("  PASS: MuPDF system font loader hooks, SoftMask theme preservation, safe canvasWrapper containment & PDFDetailView guard verified");
+}
+
+console.log("\n[ALL 25 VERIFICATION SUITES PASSED]");

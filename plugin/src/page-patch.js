@@ -201,7 +201,7 @@
       if (cssOpt) {
         parts.push(
           `.pdfViewer .page { contain: layout style; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14) !important; }`,
-          `.pdfViewer .canvasWrapper { contain: strict; }`,
+          `.pdfViewer .canvasWrapper { contain: layout style paint; }`,
           `.pdfViewer .textLayer { contain: layout style paint; }`
         );
       }
@@ -942,8 +942,13 @@
         const maxOutScale = Number(cfg.maxOutputScale) || 0;
         const adaptiveHiDPI = !!cfg.adaptiveHiDPI;
         const maxPageMP = Number(cfg.maxPageMegapixels) || 0;
+        const isDetailTile =
+          !!params.operationsFilter ||
+          !!targetCanvas.classList?.contains?.("detailView") ||
+          !!(targetCanvas.style && (targetCanvas.style.top || targetCanvas.style.left));
         const isFullPageTransform =
-          !params.transform || (Math.abs(params.transform[4]) < 1 && Math.abs(params.transform[5]) < 1);
+          !isDetailTile &&
+          (!params.transform || (Math.abs(params.transform[4]) < 1 && Math.abs(params.transform[5]) < 1));
         if (
           isMainPage &&
           !ctxAlreadyProvided &&

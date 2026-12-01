@@ -1,4 +1,6 @@
 #include "mupdf_render.h"
+#include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,16 +11,22 @@
 
 typedef SRWLOCK zot_mutex_t;
 static SRWLOCK g_freetype_lock = SRWLOCK_INIT;
+static SRWLOCK g_sysfont_lock = SRWLOCK_INIT;
 
 static void zot_mutex_init(zot_mutex_t *m) { InitializeSRWLock(m); }
 static void zot_mutex_destroy(zot_mutex_t *m) { (void)m; }
 static void zot_mutex_lock(zot_mutex_t *m) { AcquireSRWLockExclusive(m); }
 static void zot_mutex_unlock(zot_mutex_t *m) { ReleaseSRWLockExclusive(m); }
 #else
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef pthread_mutex_t zot_mutex_t;
 static pthread_mutex_t g_freetype_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_sysfont_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void zot_mutex_init(zot_mutex_t *m) { pthread_mutex_init(m, NULL); }
 static void zot_mutex_destroy(zot_mutex_t *m) { pthread_mutex_destroy(m); }
@@ -57,6 +65,872 @@ const char *zot_mupdf_version(void) {
     return FZ_VERSION;
 }
 
+/* ============================================================================
+ * Cross-Platform Zero-Copy System Font Loader for MuPDF
+ * Resolves non-embedded CJK (GB1/CNS1/Japan1/Korea1), Chinese UTF-8 & GBK
+ * PostScript font names, Windows/Office/Math/Symbol fonts, and Unicode
+ * fallbacks using OS shared read-only memory mappings (zero private RAM copy!)
+ * plus Windows GDI exact-face lookup (GDI32.dll only) for user-installed fonts.
+ * ============================================================================ */
+
+#define ZOT_MAX_MAPPED_SYSFONTS 48
+
+typedef struct {
+    char path[384];
+    const unsigned char *data;
+    size_t len;
+    int ok;
+} MappedSysFont;
+
+static MappedSysFont g_mapped_sysfonts[ZOT_MAX_MAPPED_SYSFONTS];
+static int g_mapped_sysfont_count = 0;
+
+#if defined(_WIN32)
+static char g_win_fonts_dir[320] = {0};
+static int g_win_fonts_dir_init = 0;
+
+static const char *get_win_fonts_dir(void) {
+    zot_mutex_lock(&g_sysfont_lock);
+    if (!g_win_fonts_dir_init) {
+        wchar_t wdir[MAX_PATH];
+        UINT n = GetWindowsDirectoryW(wdir, MAX_PATH);
+        if (n > 0 && n < MAX_PATH - 16) {
+            char utf8[280];
+            int len = WideCharToMultiByte(CP_UTF8, 0, wdir, -1, utf8, (int)sizeof(utf8), NULL, NULL);
+            if (len > 0 && (size_t)len + 8 < sizeof(g_win_fonts_dir)) {
+                size_t slen = strlen(utf8);
+                if (slen > 0 && (utf8[slen - 1] == '\\' || utf8[slen - 1] == '/')) {
+                    snprintf(g_win_fonts_dir, sizeof(g_win_fonts_dir), "%sFonts\\", utf8);
+                } else {
+                    snprintf(g_win_fonts_dir, sizeof(g_win_fonts_dir), "%s\\Fonts\\", utf8);
+                }
+            }
+        }
+        if (!g_win_fonts_dir[0]) {
+            snprintf(g_win_fonts_dir, sizeof(g_win_fonts_dir), "C:\\Windows\\Fonts\\");
+        }
+        g_win_fonts_dir_init = 1;
+    }
+    zot_mutex_unlock(&g_sysfont_lock);
+    return g_win_fonts_dir;
+}
+#endif
+
+static int get_mapped_sysfont(const char *path, const unsigned char **out_data, size_t *out_len) {
+    if (!path || !path[0]) return 0;
+
+    zot_mutex_lock(&g_sysfont_lock);
+    for (int i = 0; i < g_mapped_sysfont_count; i++) {
+        if (strcmp(g_mapped_sysfonts[i].path, path) == 0) {
+            int ok = g_mapped_sysfonts[i].ok;
+            if (ok) {
+                *out_data = g_mapped_sysfonts[i].data;
+                *out_len = g_mapped_sysfonts[i].len;
+            }
+            zot_mutex_unlock(&g_sysfont_lock);
+            return ok;
+        }
+    }
+    zot_mutex_unlock(&g_sysfont_lock);
+
+    const unsigned char *mapped = NULL;
+    size_t mapped_len = 0;
+
+#if defined(_WIN32)
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (wlen > 0 && wlen < 1024) {
+        wchar_t wpath[1024];
+        if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen) > 0) {
+            HANDLE hFile = CreateFileW(
+                wpath,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                NULL,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                NULL
+            );
+            if (hFile != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER sz;
+                if (GetFileSizeEx(hFile, &sz) && sz.QuadPart > 64 && sz.QuadPart <= (128LL << 20)) {
+                    HANDLE hMap = CreateFileMappingW(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+                    if (hMap) {
+                        void *view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+                        if (view) {
+                            mapped = (const unsigned char *)view;
+                            mapped_len = (size_t)sz.QuadPart;
+                        }
+                        CloseHandle(hMap);
+                    }
+                }
+                CloseHandle(hFile);
+            }
+        }
+    }
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size > 64 && st.st_size <= (off_t)(128LL << 20)) {
+            void *view = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+            if (view != MAP_FAILED) {
+                mapped = (const unsigned char *)view;
+                mapped_len = (size_t)st.st_size;
+            }
+        }
+        close(fd);
+    }
+#endif
+
+    zot_mutex_lock(&g_sysfont_lock);
+    for (int i = 0; i < g_mapped_sysfont_count; i++) {
+        if (strcmp(g_mapped_sysfonts[i].path, path) == 0) {
+            // Another worker raced and populated this slot first: unmap our duplicate mapping cleanly.
+            if (mapped) {
+#if defined(_WIN32)
+                UnmapViewOfFile(mapped);
+#else
+                munmap((void *)mapped, mapped_len);
+#endif
+            }
+            int ok = g_mapped_sysfonts[i].ok;
+            if (ok) {
+                *out_data = g_mapped_sysfonts[i].data;
+                *out_len = g_mapped_sysfonts[i].len;
+            }
+            zot_mutex_unlock(&g_sysfont_lock);
+            return ok;
+        }
+    }
+    if (g_mapped_sysfont_count < ZOT_MAX_MAPPED_SYSFONTS) {
+        MappedSysFont *slot = &g_mapped_sysfonts[g_mapped_sysfont_count++];
+        snprintf(slot->path, sizeof(slot->path), "%s", path);
+        slot->data = mapped;
+        slot->len = mapped_len;
+        slot->ok = mapped != NULL ? 1 : 0;
+        if (slot->ok) {
+            *out_data = slot->data;
+            *out_len = slot->len;
+        }
+        zot_mutex_unlock(&g_sysfont_lock);
+        return slot->ok;
+    }
+    zot_mutex_unlock(&g_sysfont_lock);
+
+    // Cache full: release mapping (never leak) and fail over to next candidate or buffer load.
+    if (mapped) {
+#if defined(_WIN32)
+        UnmapViewOfFile(mapped);
+#else
+        munmap((void *)mapped, mapped_len);
+#endif
+    }
+    return 0;
+}
+
+static fz_font *load_mapped_font_file(fz_context *ctx, const char *display_name, const char *full_path, int index) {
+    const unsigned char *data = NULL;
+    size_t len = 0;
+    if (!get_mapped_sysfont(full_path, &data, &len) || !data || len == 0 || len > (size_t)INT_MAX) {
+        return NULL;
+    }
+    fz_font *font = NULL;
+    fz_var(font);
+    fz_try(ctx) {
+        font = fz_new_font_from_memory(ctx, display_name, data, (int)len, index, 0);
+    }
+    fz_catch(ctx) {
+        font = NULL;
+    }
+    return font;
+}
+
+#if defined(_WIN32)
+static fz_font *load_win_font(fz_context *ctx, const char *display_name, const char *filename, int index) {
+    char full[384];
+    int n = snprintf(full, sizeof(full), "%s%s", get_win_fonts_dir(), filename);
+    if (n <= 0 || (size_t)n >= sizeof(full)) return NULL;
+    return load_mapped_font_file(ctx, display_name, full, index);
+}
+#endif
+
+static const char *strip_subset_prefix(const char *name) {
+    if (!name) return "";
+    // Standard PDF font subset tag: 6 uppercase ASCII letters followed by '+' (e.g. ABCDEF+SimSun)
+    int i;
+    for (i = 0; i < 6; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 'A' || c > 'Z') return name;
+    }
+    return name[6] == '+' ? name + 7 : name;
+}
+
+static int contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int contains_bytes(const char *hay, const char *needle) {
+    return (hay && needle && needle[0] && strstr(hay, needle) != NULL) ? 1 : 0;
+}
+
+static int is_pdf_base14_name(const char *name) {
+    static const char *const kBase14[] = {
+        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+        "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+        "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+        "Symbol", "ZapfDingbats",
+        NULL
+    };
+    if (!name || !name[0]) return 0;
+    for (int i = 0; kBase14[i]; i++) {
+        if (strcmp(name, kBase14[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int name_hints_bold(const char *name) {
+    return contains_ci(name, "bold") || contains_ci(name, "heavy") ||
+           contains_ci(name, "black") || contains_ci(name, "demi") ||
+           contains_ci(name, "-b") || contains_ci(name, ",b") ||
+           contains_bytes(name, "\xE7\xB2\x97") || /* UTF-8 粗 */
+           contains_bytes(name, "\xB4\xD6");       /* GBK 粗 */
+}
+
+/* Detect UTF-8 CJK Unified/Kana/Hangul (3-byte E3..ED/EF sequences) or raw GBK Chinese byte pairs
+ * without misclassifying European Latin-1 UTF-8 accented font names (C2..C5 xx). */
+static int name_looks_cjk(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (contains_ci(name, "--gb1") || contains_ci(name, "-gb1") ||
+        contains_ci(name, "_gb2312") || contains_ci(name, "gb2312") ||
+        contains_ci(name, "gbk") || contains_ci(name, "gb18030") ||
+        contains_ci(name, "cjk") || contains_ci(name, "--cns1") ||
+        contains_ci(name, "--japan1") || contains_ci(name, "--korea1") ||
+        contains_ci(name, "big5")) {
+        return 1;
+    }
+    // Common Chinese foundry prefixes (FangZheng FZ*, HanYi HY*)
+    if (((name[0] == 'F' && name[1] == 'Z') || (name[0] == 'H' && name[1] == 'Y')) &&
+        isalpha((unsigned char)name[2])) {
+        return 1;
+    }
+    const unsigned char *p = (const unsigned char *)name;
+    while (*p) {
+        // UTF-8 CJK/Kana/Hangul/Fullwidth: U+3000..U+D7FF (E3..ED) or U+F900..U+FFEF (EF)
+        if (((p[0] >= 0xE3 && p[0] <= 0xED) || p[0] == 0xEF) &&
+            (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            return 1;
+        }
+        // Raw GBK/GB2312 2-byte Chinese character (lead 0xB0..0xF7, trail 0xA1..0xFE, not valid 2-byte UTF-8)
+        if (p[0] >= 0xB0 && p[0] <= 0xF7 && p[1] >= 0xA1 && p[1] <= 0xFE) {
+            if (!((p[0] >= 0xC2 && p[0] <= 0xDF) && (p[1] >= 0x80 && p[1] <= 0xBF))) {
+                return 1;
+            }
+        }
+        p++;
+    }
+    return 0;
+}
+
+typedef struct {
+    const char *file;
+    int index;
+} FontCandidate;
+
+static fz_font *load_first_candidate(fz_context *ctx, const char *display_name, const FontCandidate *list) {
+    if (!list) return NULL;
+    for (int i = 0; list[i].file; i++) {
+#if defined(_WIN32)
+        fz_font *f = load_win_font(ctx, display_name, list[i].file, list[i].index);
+#else
+        fz_font *f = load_mapped_font_file(ctx, display_name, list[i].file, list[i].index);
+#endif
+        if (f) return f;
+    }
+    return NULL;
+}
+
+#if defined(_WIN32)
+static int wface_eq_norm(const wchar_t *a, const wchar_t *b) {
+    if (!a || !b) return 0;
+    size_t ia = 0, ib = 0;
+    while (a[ia] || b[ib]) {
+        while (a[ia] == L' ' || a[ia] == L'-' || a[ia] == L'_' || a[ia] == L',') ia++;
+        while (b[ib] == L' ' || b[ib] == L'-' || b[ib] == L'_' || b[ib] == L',') ib++;
+        wchar_t ca = a[ia];
+        wchar_t cb = b[ib];
+        if (!ca && !cb) return 1;
+        if (!ca || !cb) return 0;
+        if (ca >= L'A' && ca <= L'Z') ca = (wchar_t)(ca - L'A' + L'a');
+        if (cb >= L'A' && cb <= L'Z') cb = (wchar_t)(cb - L'A' + L'a');
+        if (ca != cb) return 0;
+        ia++;
+        ib++;
+    }
+    return 1;
+}
+
+static void strip_ps_style_suffix(char *buf) {
+    static const char *const kSuffixes[] = {
+        ",BoldItalic", ",BoldOblique", ",Bold", ",Italic", ",Oblique", ",Regular",
+        "-BoldItalic", "-BoldOblique", "-BoldMT", "-ItalicMT", "-BoldItalicMT",
+        "-Identity-H", "-Identity-V", "-UniGB-UTF16-H", "-UniGB-UCS2-H",
+        "-Regular", "-Roman", "-Medium", "-Light", "-Bold", "-Italic", "-Oblique",
+        "PS-BoldItalicMT", "PS-BoldMT", "PS-ItalicMT", "PSMT", "MT",
+        NULL
+    };
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        size_t len = strlen(buf);
+        for (int i = 0; kSuffixes[i]; i++) {
+            size_t slen = strlen(kSuffixes[i]);
+            if (len > slen) {
+                const char *tail = buf + len - slen;
+                size_t j = 0;
+                while (j < slen && tolower((unsigned char)tail[j]) == tolower((unsigned char)kSuffixes[i][j])) j++;
+                if (j == slen) {
+                    buf[len - slen] = '\0';
+                    changed = 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static fz_font *try_load_gdi_font(fz_context *ctx, const char *orig_name, const char *clean_name, int bold, int italic) {
+    if (!clean_name || !clean_name[0]) return NULL;
+    char fam[128];
+    snprintf(fam, sizeof(fam), "%s", clean_name);
+    strip_ps_style_suffix(fam);
+    if (!fam[0]) return NULL;
+
+    wchar_t wface[128];
+    int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, fam, -1, wface, 128);
+    if (wn <= 0) {
+        // Many Chinese PDFs encode font names in raw GBK (CP936) instead of UTF-8!
+        wn = MultiByteToWideChar(936, 0, fam, -1, wface, 128);
+    }
+    if (wn <= 0) {
+        wn = MultiByteToWideChar(CP_ACP, 0, fam, -1, wface, 128);
+    }
+    if (wn <= 0 || wface[0] == 0) return NULL;
+
+    // Use CreateCompatibleDC(NULL) (GDI32.dll ONLY — zero USER32.dll dependency!)
+    HDC hdc = CreateCompatibleDC(NULL);
+    if (!hdc) return NULL;
+
+    HFONT hfont = CreateFontW(
+        0, 0, 0, 0,
+        bold ? FW_BOLD : FW_NORMAL,
+        italic ? TRUE : FALSE,
+        FALSE, FALSE,
+        DEFAULT_CHARSET,
+        OUT_TT_ONLY_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        DEFAULT_QUALITY,
+        DEFAULT_PITCH | FF_DONTCARE,
+        wface
+    );
+    if (!hfont) {
+        DeleteDC(hdc);
+        return NULL;
+    }
+
+    HGDIOBJ old_obj = SelectObject(hdc, hfont);
+    wchar_t actual_face[128] = {0};
+    int flen = GetTextFaceW(hdc, 128, actual_face);
+    if (flen <= 0 || !wface_eq_norm(wface, actual_face)) {
+        SelectObject(hdc, old_obj);
+        DeleteObject(hfont);
+        DeleteDC(hdc);
+        return NULL;
+    }
+
+    // Check TTC ('ttcf' little-endian tag) first so TrueType Collections keep valid table offsets
+    DWORD table_tag = 0x66637474u; /* 't' | ('t'<<8) | ('c'<<16) | ('f'<<24) */
+    DWORD data_len = GetFontData(hdc, table_tag, 0, NULL, 0);
+    int is_ttc = 1;
+    if (data_len == GDI_ERROR || data_len <= 64 || data_len > (64u << 20)) {
+        table_tag = 0;
+        is_ttc = 0;
+        data_len = GetFontData(hdc, 0, 0, NULL, 0);
+    }
+
+    unsigned char *raw = NULL;
+    if (data_len != GDI_ERROR && data_len > 64 && data_len <= (64u << 20)) {
+        raw = (unsigned char *)malloc(data_len);
+        if (raw) {
+            DWORD got = GetFontData(hdc, table_tag, 0, raw, data_len);
+            if (got != data_len) {
+                free(raw);
+                raw = NULL;
+            }
+        }
+    }
+
+    SelectObject(hdc, old_obj);
+    DeleteObject(hfont);
+    DeleteDC(hdc);
+
+    if (!raw) return NULL;
+
+    unsigned ttc_num_fonts = 0;
+    if (is_ttc && data_len >= 12) {
+        ttc_num_fonts = ((unsigned)raw[8] << 24) |
+                        ((unsigned)raw[9] << 16) |
+                        ((unsigned)raw[10] << 8) |
+                        (unsigned)raw[11];
+    }
+
+    fz_buffer *buf = NULL;
+    fz_font *font = NULL;
+    fz_var(buf);
+    fz_var(font);
+    fz_try(ctx) {
+        buf = fz_new_buffer(ctx, (size_t)data_len);
+        fz_append_data(ctx, buf, raw, (size_t)data_len);
+        free(raw);
+        raw = NULL;
+
+        int sub_idx = 0;
+        if (is_ttc && ttc_num_fonts > 1 && ttc_num_fonts <= 8) {
+            // If TTC has multiple faces (e.g. SimSun/NSimSun or Cambria/Cambria Math), match by face name if needed
+            char actual_utf8[128] = {0};
+            WideCharToMultiByte(CP_UTF8, 0, actual_face, -1, actual_utf8, (int)sizeof(actual_utf8), NULL, NULL);
+            for (unsigned idx = 0; idx < ttc_num_fonts; idx++) {
+                fz_font *cand = fz_new_font_from_buffer(ctx, NULL, buf, (int)idx, 0);
+                const char *cname = fz_font_name(ctx, cand);
+                if (cname && actual_utf8[0] && contains_ci(cname, actual_utf8)) {
+                    sub_idx = (int)idx;
+                    fz_drop_font(ctx, cand);
+                    break;
+                }
+                fz_drop_font(ctx, cand);
+            }
+        }
+        font = fz_new_font_from_buffer(ctx, orig_name, buf, sub_idx, 0);
+    }
+    fz_always(ctx) {
+        if (raw) free(raw);
+        fz_drop_buffer(ctx, buf);
+    }
+    fz_catch(ctx) {
+        font = NULL;
+    }
+    return font;
+}
+#endif
+
+static fz_font *try_load_named_cjk_font(fz_context *ctx, const char *orig_name, const char *name, int bold) {
+    if (!name || !name[0]) return NULL;
+    int is_bold = bold || name_hints_bold(name);
+
+#if defined(_WIN32)
+    static const FontCandidate kSTZhongsong[] = { {"STZHONGS.TTF", 0}, {"STSONG.TTF", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kSTSong[]      = { {"STSONG.TTF", 0}, {"simsun.ttc", 0}, {"msyh.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kSTFangsong[]  = { {"STFANGSO.TTF", 0}, {"simfang.ttf", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kSTKaiti[]     = { {"STKAITI.TTF", 0}, {"simkai.ttf", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kSTXihei[]     = { {"STXIHEI.TTF", 0}, {"simhei.ttf", 0}, {"msyh.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kSTXingkai[]   = { {"STXINGKA.TTF", 0}, {"simkai.ttf", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kSTLiti[]      = { {"STLITI.TTF", 0}, {"SIMLI.TTF", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kSTXinwei[]    = { {"STXINWEI.TTF", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kFangSong[]    = { {"simfang.ttf", 0}, {"STFANGSO.TTF", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kKaiTi[]       = { {"simkai.ttf", 0}, {"STKAITI.TTF", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kYaHei[]       = { {"msyh.ttc", 0}, {"simhei.ttf", 0}, {"Deng.ttf", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kYaHeiBold[]   = { {"msyhbd.ttc", 0}, {"msyh.ttc", 0}, {"simhei.ttf", 0}, {NULL, 0} };
+    static const FontCandidate kDengXian[]    = { {"Deng.ttf", 0}, {"msyh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kDengXianBold[]= { {"Dengb.ttf", 0}, {"Deng.ttf", 0}, {"msyhbd.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kLiSu[]        = { {"SIMLI.TTF", 0}, {"STLITI.TTF", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kYouYuan[]     = { {"SIMYOU.TTF", 0}, {"msyh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kSimHei[]      = { {"simhei.ttf", 0}, {"msyh.ttc", 0}, {"STXIHEI.TTF", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kNSimSun[]     = { {"simsun.ttc", 1}, {"simsun.ttc", 0}, {"STSONG.TTF", 0}, {NULL, 0} };
+    static const FontCandidate kSimSun[]      = { {"simsun.ttc", 0}, {"STSONG.TTF", 0}, {"simfang.ttf", 0}, {"msyh.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kJhengHei[]    = { {"msjh.ttc", 0}, {"mingliu.ttc", 0}, {"msyh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kJhengHeiBold[]= { {"msjhbd.ttc", 0}, {"msjh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kMingLiU[]     = { {"mingliu.ttc", 0}, {"msjh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kJpMincho[]    = { {"yumin.ttf", 0}, {"msmincho.ttc", 0}, {"YuGothR.ttc", 0}, {"msgothic.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kJpGothic[]    = { {"YuGothR.ttc", 0}, {"msgothic.ttc", 0}, {"meiryo.ttc", 0}, {"msyh.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kJpGothicBold[]= { {"YuGothB.ttc", 0}, {"YuGothM.ttc", 0}, {"YuGothR.ttc", 0}, {"msgothic.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kKrMalgun[]    = { {"malgun.ttf", 0}, {"batang.ttc", 0}, {"gulim.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kKrMalgunBold[]= { {"malgunbd.ttf", 0}, {"malgun.ttf", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+
+    // Sinotype (华文)
+    if (contains_ci(name, "stzhongsong") || contains_bytes(name, "\xE5\x8D\x8E\xE6\x96\x87\xE4\xB8\xAD\xE5\xAE\x8B") || contains_bytes(name, "\xBB\xAA\xCE\xC4\xD6\xD0\xCB\xCE"))
+        return load_first_candidate(ctx, orig_name, kSTZhongsong);
+    if (contains_ci(name, "stfangsong") || contains_bytes(name, "\xE5\x8D\x8E\xE6\x96\x87\xE4\xBB\xBF\xE5\xAE\x8B") || contains_bytes(name, "\xBB\xAA\xCE\xC4\xB7\xC2\xCB\xCE"))
+        return load_first_candidate(ctx, orig_name, kSTFangsong);
+    if (contains_ci(name, "stkaiti") || contains_bytes(name, "\xE5\x8D\x8E\xE6\x96\x87\xE6\xA5\xB7\xE4\xBD\x93") || contains_bytes(name, "\xBB\xAA\xCE\xC4\xBF\xAC\xCC\xE5"))
+        return load_first_candidate(ctx, orig_name, kSTKaiti);
+    if (contains_ci(name, "stxihei") || contains_ci(name, "stheiti") || contains_bytes(name, "\xE5\x8D\x8E\xE6\x96\x87\xE7\xBB\x86\xE9\xBB\x91") || contains_bytes(name, "\xBB\xAA\xCE\xC4\xCF\xB8\xBA\xDA"))
+        return load_first_candidate(ctx, orig_name, kSTXihei);
+    if (contains_ci(name, "stxingkai") || contains_bytes(name, "\xE5\x8D\x8E\xE6\x96\x87\xE8\xA1\x8C\xE6\xA5\xB7") || contains_bytes(name, "\xBB\xAA\xCE\xC4\xD0\xD0\xBF\xAC"))
+        return load_first_candidate(ctx, orig_name, kSTXingkai);
+    if (contains_ci(name, "stliti") || contains_bytes(name, "\xE5\x8D\x8E\xE6\x96\x87\xE9\x9A\xB6\xE4\xB9\xA6") || contains_bytes(name, "\xBB\xAA\xCE\xC4\xC1\xA5\xCA\xE9"))
+        return load_first_candidate(ctx, orig_name, kSTLiti);
+    if (contains_ci(name, "stxinwei") || contains_bytes(name, "\xE5\x8D\x8E\xE6\x96\x87\xE6\x96\xB0\xE9\xAD\x8F") || contains_bytes(name, "\xBB\xAA\xCE\xC4\xD0\xC2\xCE\xBA"))
+        return load_first_candidate(ctx, orig_name, kSTXinwei);
+    if (contains_ci(name, "stsong") || contains_bytes(name, "\xE5\x8D\x8E\xE6\x96\x87\xE5\xAE\x8B\xE4\xBD\x93") || contains_bytes(name, "\xBB\xAA\xCE\xC4\xCB\xCE\xCC\xE5"))
+        return load_first_candidate(ctx, orig_name, kSTSong);
+
+    // FangSong / KaiTi / YaHei / DengXian / LiSu / YouYuan / SimHei / SimSun (ASCII + UTF-8 + GBK + FangZheng + Adobe)
+    if (contains_ci(name, "fangsong") || contains_ci(name, "fzfs") || contains_bytes(name, "\xE4\xBB\xBF\xE5\xAE\x8B") || contains_bytes(name, "\xB7\xC2\xCB\xCE"))
+        return load_first_candidate(ctx, orig_name, kFangSong);
+    if (contains_ci(name, "kaiti") || contains_ci(name, "fzkai") || contains_ci(name, "fzkt") || contains_ci(name, "biaukai") || contains_ci(name, "dfkai") || contains_bytes(name, "\xE6\xA5\xB7\xE4\xBD\x93") || contains_bytes(name, "\xBF\xAC\xCC\xE5"))
+        return load_first_candidate(ctx, orig_name, kKaiTi);
+    if (contains_ci(name, "yahei") || contains_ci(name, "msyh") || contains_bytes(name, "\xE9\x9B\x85\xE9\xBB\x91") || contains_bytes(name, "\xD1\xC5\xBA\xDA"))
+        return load_first_candidate(ctx, orig_name, is_bold ? kYaHeiBold : kYaHei);
+    if (contains_ci(name, "dengxian") || contains_bytes(name, "\xE7\xAD\x89\xE7\xBA\xBF") || contains_bytes(name, "\xB5\xC8\xCF\xDF"))
+        return load_first_candidate(ctx, orig_name, is_bold ? kDengXianBold : kDengXian);
+    if (contains_ci(name, "lisu") || contains_bytes(name, "\xE9\x9A\xB6\xE4\xB9\xA6") || contains_bytes(name, "\xC1\xA5\xCA\xE9"))
+        return load_first_candidate(ctx, orig_name, kLiSu);
+    if (contains_ci(name, "youyuan") || contains_bytes(name, "\xE5\xB9\xBC\xE5\x9C\x86") || contains_bytes(name, "\xD3\xD7\xD4\xB2"))
+        return load_first_candidate(ctx, orig_name, kYouYuan);
+    if (contains_ci(name, "simhei") || contains_ci(name, "heiti") || contains_ci(name, "fzht") || contains_ci(name, "fzhei") || contains_ci(name, "pingfang") || contains_ci(name, "sourcehansans") || contains_ci(name, "notosanscjk") || contains_bytes(name, "\xE9\xBB\x91\xE4\xBD\x93") || contains_bytes(name, "\xBA\xDA\xCC\xE5"))
+        return load_first_candidate(ctx, orig_name, kSimHei);
+    if (contains_ci(name, "nsimsun") || contains_bytes(name, "\xE6\x96\xB0\xE5\xAE\x8B\xE4\xBD\x93") || contains_bytes(name, "\xD0\xC2\xCB\xCE\xCC\xE5"))
+        return load_first_candidate(ctx, orig_name, kNSimSun);
+    if (contains_ci(name, "simsun") || contains_ci(name, "songti") || contains_ci(name, "adobesong") || contains_ci(name, "fzshusong") || contains_ci(name, "fzss") || contains_ci(name, "fzbys") || contains_ci(name, "fzxbs") || contains_ci(name, "sourcehanserif") || contains_ci(name, "notoserifcjk") || contains_bytes(name, "\xE5\xAE\x8B\xE4\xBD\x93") || contains_bytes(name, "\xE4\xB9\xA6\xE5\xAE\x8B") || contains_bytes(name, "\xCB\xCE\xCC\xE5") || contains_bytes(name, "\xCA\xE9\xCB\xCE"))
+        return load_first_candidate(ctx, orig_name, kSimSun);
+
+    // Traditional Chinese / Japanese / Korean named fonts
+    if (contains_ci(name, "jhenghei") || contains_ci(name, "msjh") || contains_bytes(name, "\xE6\xAD\xA3\xE9\xBB\x91"))
+        return load_first_candidate(ctx, orig_name, is_bold ? kJhengHeiBold : kJhengHei);
+    if (contains_ci(name, "mingliu") || contains_ci(name, "adobeming") || contains_ci(name, "msung") || contains_bytes(name, "\xE6\x98\x8E\xE9\xAB\x94") || contains_bytes(name, "\xE7\xB4\xB0\xE6\x98\x8E"))
+        return load_first_candidate(ctx, orig_name, kMingLiU);
+    if (contains_ci(name, "mincho") || contains_ci(name, "kozmin") || contains_ci(name, "heiseimin") || contains_ci(name, "ryumin"))
+        return load_first_candidate(ctx, orig_name, kJpMincho);
+    if (contains_ci(name, "yugoth") || contains_ci(name, "msgothic") || contains_ci(name, "ms-gothic") || contains_ci(name, "ms-pgothic") || contains_ci(name, "meiryo") || contains_ci(name, "kozgo") || contains_ci(name, "heiseikakugo") || contains_ci(name, "hiragino"))
+        return load_first_candidate(ctx, orig_name, is_bold ? kJpGothicBold : kJpGothic);
+    if (contains_ci(name, "malgun") || contains_ci(name, "batang") || contains_ci(name, "gulim") || contains_ci(name, "dotum") || contains_ci(name, "myungjo") || contains_ci(name, "hygothic") || contains_ci(name, "hysmyeongjo"))
+        return load_first_candidate(ctx, orig_name, is_bold ? kKrMalgunBold : kKrMalgun);
+#elif defined(__APPLE__)
+    static const FontCandidate kMacSerif[] = {
+        {"/System/Library/Fonts/Supplemental/Songti.ttc", 0},
+        {"/Library/Fonts/Songti.ttc", 0},
+        {"/System/Library/Fonts/STHeiti Light.ttc", 0},
+        {"/System/Library/Fonts/PingFang.ttc", 0},
+        {NULL, 0}
+    };
+    static const FontCandidate kMacSans[] = {
+        {"/System/Library/Fonts/PingFang.ttc", 0},
+        {"/System/Library/Fonts/Hiragino Sans GB.ttc", 0},
+        {"/System/Library/Fonts/STHeiti Medium.ttc", 0},
+        {"/System/Library/Fonts/STHeiti Light.ttc", 0},
+        {NULL, 0}
+    };
+    static const FontCandidate kMacKai[] = {
+        {"/System/Library/Fonts/Supplemental/Kaiti.ttc", 0},
+        {"/System/Library/Fonts/Supplemental/Songti.ttc", 0},
+        {"/System/Library/Fonts/PingFang.ttc", 0},
+        {NULL, 0}
+    };
+    static const FontCandidate kMacKr[] = {
+        {"/System/Library/Fonts/AppleSDGothicNeo.ttc", 0},
+        {"/System/Library/Fonts/PingFang.ttc", 0},
+        {NULL, 0}
+    };
+    if (contains_ci(name, "kaiti") || contains_ci(name, "fzkt") || contains_bytes(name, "\xE6\xA5\xB7\xE4\xBD\x93") || contains_bytes(name, "\xBF\xAC\xCC\xE5"))
+        return load_first_candidate(ctx, orig_name, kMacKai);
+    if (contains_ci(name, "simsun") || contains_ci(name, "song") || contains_ci(name, "fangsong") || contains_ci(name, "mingliu") || contains_ci(name, "mincho") || contains_ci(name, "fzss") || contains_ci(name, "fzfs") || contains_bytes(name, "\xE5\xAE\x8B") || contains_bytes(name, "\xCB\xCE"))
+        return load_first_candidate(ctx, orig_name, kMacSerif);
+    if (contains_ci(name, "simhei") || contains_ci(name, "heiti") || contains_ci(name, "yahei") || contains_ci(name, "dengxian") || contains_ci(name, "jhenghei") || contains_ci(name, "gothic") || contains_ci(name, "pingfang") || contains_ci(name, "fzht") || contains_bytes(name, "\xE9\xBB\x91") || contains_bytes(name, "\xBA\xDA"))
+        return load_first_candidate(ctx, orig_name, kMacSans);
+    if (contains_ci(name, "malgun") || contains_ci(name, "batang") || contains_ci(name, "gulim") || contains_ci(name, "dotum") || contains_ci(name, "myungjo"))
+        return load_first_candidate(ctx, orig_name, kMacKr);
+    (void)is_bold;
+#else
+    static const FontCandidate kLinSerif[] = {
+        {"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/truetype/arphic/uming.ttc", 0},
+        {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
+        {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
+        {NULL, 0}
+    };
+    static const FontCandidate kLinSans[] = {
+        {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
+        {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
+        {"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 0},
+        {NULL, 0}
+    };
+    if (contains_ci(name, "simsun") || contains_ci(name, "song") || contains_ci(name, "fangsong") || contains_ci(name, "kaiti") || contains_ci(name, "mingliu") || contains_ci(name, "mincho") || contains_ci(name, "fzss") || contains_ci(name, "fzfs") || contains_ci(name, "fzkt") || contains_bytes(name, "\xE5\xAE\x8B") || contains_bytes(name, "\xE6\xA5\xB7") || contains_bytes(name, "\xCB\xCE") || contains_bytes(name, "\xBF\xAC"))
+        return load_first_candidate(ctx, orig_name, kLinSerif);
+    if (contains_ci(name, "simhei") || contains_ci(name, "heiti") || contains_ci(name, "yahei") || contains_ci(name, "dengxian") || contains_ci(name, "jhenghei") || contains_ci(name, "gothic") || contains_ci(name, "malgun") || contains_ci(name, "batang") || contains_ci(name, "gulim") || contains_ci(name, "fzht") || contains_bytes(name, "\xE9\xBB\x91") || contains_bytes(name, "\xBA\xDA"))
+        return load_first_candidate(ctx, orig_name, kLinSans);
+    (void)is_bold;
+#endif
+    return NULL;
+}
+
+static fz_font *try_load_cjk_by_ordering(fz_context *ctx, const char *display_name, int ordering, int serif, int bold) {
+#if defined(_WIN32)
+    static const FontCandidate kGBSerif[]     = { {"simsun.ttc", 0}, {"STSONG.TTF", 0}, {"simfang.ttf", 0}, {"msyh.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kGBSans[]      = { {"msyh.ttc", 0}, {"simhei.ttf", 0}, {"Deng.ttf", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kGBSansBold[]  = { {"msyhbd.ttc", 0}, {"simhei.ttf", 0}, {"msyh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kCNSSerif[]    = { {"mingliu.ttc", 0}, {"simsun.ttc", 0}, {"msjh.ttc", 0}, {"msyh.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kCNSSans[]     = { {"msjh.ttc", 0}, {"mingliu.ttc", 0}, {"msyh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kCNSSansBold[] = { {"msjhbd.ttc", 0}, {"msjh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kJPSerif[]     = { {"yumin.ttf", 0}, {"msmincho.ttc", 0}, {"YuGothR.ttc", 0}, {"msgothic.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kJPSans[]      = { {"YuGothR.ttc", 0}, {"msgothic.ttc", 0}, {"meiryo.ttc", 0}, {"msyh.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kJPSansBold[]  = { {"YuGothB.ttc", 0}, {"YuGothM.ttc", 0}, {"YuGothR.ttc", 0}, {"msgothic.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kKRSans[]      = { {"malgun.ttf", 0}, {"batang.ttc", 0}, {"gulim.ttc", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+    static const FontCandidate kKRSansBold[]  = { {"malgunbd.ttf", 0}, {"malgun.ttf", 0}, {"simsun.ttc", 0}, {NULL, 0} };
+
+    switch (ordering) {
+        case FZ_ADOBE_CNS:
+            return load_first_candidate(ctx, display_name, serif ? kCNSSerif : (bold ? kCNSSansBold : kCNSSans));
+        case FZ_ADOBE_JAPAN:
+            return load_first_candidate(ctx, display_name, serif ? kJPSerif : (bold ? kJPSansBold : kJPSans));
+        case FZ_ADOBE_KOREA:
+            return load_first_candidate(ctx, display_name, bold ? kKRSansBold : kKRSans);
+        case FZ_ADOBE_GB:
+        default:
+            return load_first_candidate(ctx, display_name, serif ? kGBSerif : (bold ? kGBSansBold : kGBSans));
+    }
+#elif defined(__APPLE__)
+    static const FontCandidate kMacSerif[] = {
+        {"/System/Library/Fonts/Supplemental/Songti.ttc", 0},
+        {"/Library/Fonts/Songti.ttc", 0},
+        {"/System/Library/Fonts/STHeiti Light.ttc", 0},
+        {"/System/Library/Fonts/PingFang.ttc", 0},
+        {NULL, 0}
+    };
+    static const FontCandidate kMacSans[] = {
+        {"/System/Library/Fonts/PingFang.ttc", 0},
+        {"/System/Library/Fonts/Hiragino Sans GB.ttc", 0},
+        {"/System/Library/Fonts/STHeiti Medium.ttc", 0},
+        {"/System/Library/Fonts/STHeiti Light.ttc", 0},
+        {NULL, 0}
+    };
+    static const FontCandidate kMacKr[] = {
+        {"/System/Library/Fonts/AppleSDGothicNeo.ttc", 0},
+        {"/System/Library/Fonts/PingFang.ttc", 0},
+        {NULL, 0}
+    };
+    (void)bold;
+    if (ordering == FZ_ADOBE_KOREA) return load_first_candidate(ctx, display_name, kMacKr);
+    return load_first_candidate(ctx, display_name, serif ? kMacSerif : kMacSans);
+#else
+    static const FontCandidate kLinSerif[] = {
+        {"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/noto-cjk/NotoSerifCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/truetype/arphic/uming.ttc", 0},
+        {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
+        {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
+        {NULL, 0}
+    };
+    static const FontCandidate kLinSans[] = {
+        {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0},
+        {"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
+        {"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
+        {"/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc", 0},
+        {NULL, 0}
+    };
+    (void)ordering;
+    (void)bold;
+    return load_first_candidate(ctx, display_name, serif ? kLinSerif : kLinSans);
+#endif
+}
+
+static fz_font *zot_load_system_cjk_font(fz_context *ctx, const char *name, int ordering, int serif) {
+    const char *clean = strip_subset_prefix(name);
+    int is_bold = name_hints_bold(clean);
+
+    // 1. Try exact/aliased CJK family match first (SimSun, SimHei, KaiTi, FangSong, YaHei, STSong, FZ*, GBK names, etc.)
+    fz_font *font = try_load_named_cjk_font(ctx, name, clean, is_bold);
+    if (font) return font;
+
+#if defined(_WIN32)
+    // 2. Try Windows GDI exact face lookup for any user-installed CJK font (e.g. FangZheng, Source Han, PingFang)
+    if (clean[0]) {
+        font = try_load_gdi_font(ctx, name, clean, is_bold, 0);
+        if (font) return font;
+    }
+#endif
+
+    // 3. Fall back to best matching system font for the CID ordering & serif style
+    return try_load_cjk_by_ordering(ctx, name, ordering, serif, is_bold);
+}
+
+static fz_font *zot_load_system_font(fz_context *ctx, const char *name, int bold, int italic, int needs_exact_metrics) {
+    if (!name || !name[0]) return NULL;
+    const char *clean = strip_subset_prefix(name);
+    if (!clean[0]) return NULL;
+
+    // Keep MuPDF's built-in exact-metric URW Base14 CFF fonts for standard PDF Base14 PostScript names
+    if (is_pdf_base14_name(clean)) {
+        return NULL;
+    }
+
+    // 1. Match non-CID CJK font names (very common in Chinese Word/WPS/Acrobat/CAJ PDFs!)
+    fz_font *cjk = try_load_named_cjk_font(ctx, name, clean, bold);
+    if (cjk) return cjk;
+
+#if defined(_WIN32)
+    // 2. Fast zero-copy mapped lookup for common Windows Office / Academic / Math / Symbol fonts
+    if (contains_ci(clean, "cambriamath") || contains_ci(clean, "cambria math")) {
+        fz_font *f = load_win_font(ctx, name, "cambria.ttc", 1);
+        if (f) return f;
+    } else if (contains_ci(clean, "cambria")) {
+        const char *fn = (bold && italic) ? "cambriaz.ttf" : (bold ? "cambriab.ttf" : (italic ? "cambriai.ttf" : "cambria.ttc"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "calibri")) {
+        const char *fn = (bold && italic) ? "calibriz.ttf" : (bold ? "calibrib.ttf" : (italic ? "calibrii.ttf" : "calibri.ttf"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "timesnewroman") || contains_ci(clean, "times new roman")) {
+        const char *fn = (bold && italic) ? "timesbi.ttf" : (bold ? "timesbd.ttf" : (italic ? "timesi.ttf" : "times.ttf"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "arial") && !contains_ci(clean, "narrow") && !contains_ci(clean, "unicode")) {
+        const char *fn = (bold && italic) ? "arialbi.ttf" : (bold ? "arialbd.ttf" : (italic ? "ariali.ttf" : "arial.ttf"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "couriernew") || contains_ci(clean, "courier new")) {
+        const char *fn = (bold && italic) ? "courbi.ttf" : (bold ? "courbd.ttf" : (italic ? "couri.ttf" : "cour.ttf"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "segoeuisymbol") || contains_ci(clean, "segoe ui symbol")) {
+        fz_font *f = load_win_font(ctx, name, "seguisym.ttf", 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "segoeui") || contains_ci(clean, "segoe ui")) {
+        const char *fn = (bold && italic) ? "segoeuiz.ttf" : (bold ? "segoeuib.ttf" : (italic ? "segoeuii.ttf" : "segoeui.ttf"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "georgia")) {
+        const char *fn = (bold && italic) ? "georgiaz.ttf" : (bold ? "georgiab.ttf" : (italic ? "georgiai.ttf" : "georgia.ttf"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "verdana")) {
+        const char *fn = (bold && italic) ? "verdanaz.ttf" : (bold ? "verdanab.ttf" : (italic ? "verdanai.ttf" : "verdana.ttf"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "tahoma")) {
+        fz_font *f = load_win_font(ctx, name, bold ? "tahomabd.ttf" : "tahoma.ttf", 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "consolas")) {
+        const char *fn = (bold && italic) ? "consolaz.ttf" : (bold ? "consolab.ttf" : (italic ? "consolai.ttf" : "consola.ttf"));
+        fz_font *f = load_win_font(ctx, name, fn, 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "wingdings")) {
+        fz_font *f = load_win_font(ctx, name, "wingding.ttf", 0);
+        if (f) return f;
+    } else if (contains_ci(clean, "webdings")) {
+        fz_font *f = load_win_font(ctx, name, "webdings.ttf", 0);
+        if (f) return f;
+    }
+
+    // 3. Universal Windows GDI exact-face match (handles ANY installed system or per-user font!)
+    fz_font *gdi = try_load_gdi_font(ctx, name, clean, bold, italic);
+    if (gdi) return gdi;
+#endif
+
+    // 4. Uninstalled CJK / Chinese foundry font (e.g. FangZheng FZ*, HanYi HY*, UTF-8/GBK Chinese name):
+    //    NEVER let it fall through to Latin Base14 Nimbus (which has zero CJK glyphs and renders blank!).
+    if (!needs_exact_metrics && name_looks_cjk(clean)) {
+        int ord = FZ_ADOBE_GB;
+        if (contains_ci(clean, "cns1") || contains_ci(clean, "big5")) ord = FZ_ADOBE_CNS;
+        else if (contains_ci(clean, "japan1")) ord = FZ_ADOBE_JAPAN;
+        else if (contains_ci(clean, "korea1")) ord = FZ_ADOBE_KOREA;
+        int sans = contains_ci(clean, "hei") || contains_ci(clean, "lth") || contains_ci(clean, "ltz") ||
+                   contains_ci(clean, "gothic") || contains_ci(clean, "sans") ||
+                   contains_bytes(clean, "\xE9\xBB\x91") || contains_bytes(clean, "\xBA\xDA");
+        fz_font *fb = try_load_cjk_by_ordering(ctx, name, ord, !sans, bold || name_hints_bold(clean));
+        if (fb) return fb;
+    }
+
+    (void)needs_exact_metrics;
+    return NULL;
+}
+
+static fz_font *zot_load_system_fallback_font(fz_context *ctx, int script, int language, int serif, int bold, int italic) {
+    const char *sname = fz_lookup_script_name(ctx, script, language);
+
+    // 1. CJK scripts & languages (Han, Bopomofo, Hiragana, Katakana, Hangul)
+    if (language == FZ_LANG_zh || language == FZ_LANG_zh_Hans ||
+        (sname && (strcmp(sname, "Han") == 0 || strcmp(sname, "Bopomofo") == 0 || contains_ci(sname, "cjk")))) {
+        int ord = FZ_ADOBE_GB;
+        if (language == FZ_LANG_zh_Hant) ord = FZ_ADOBE_CNS;
+        else if (language == FZ_LANG_ja) ord = FZ_ADOBE_JAPAN;
+        else if (language == FZ_LANG_ko) ord = FZ_ADOBE_KOREA;
+        fz_font *f = try_load_cjk_by_ordering(ctx, NULL, ord, serif, bold);
+        if (f) return f;
+    }
+    if (language == FZ_LANG_zh_Hant) {
+        fz_font *f = try_load_cjk_by_ordering(ctx, NULL, FZ_ADOBE_CNS, serif, bold);
+        if (f) return f;
+    }
+    if (language == FZ_LANG_ja || (sname && (contains_ci(sname, "hiragana") || contains_ci(sname, "katakana")))) {
+        fz_font *f = try_load_cjk_by_ordering(ctx, NULL, FZ_ADOBE_JAPAN, serif, bold);
+        if (f) return f;
+    }
+    if (language == FZ_LANG_ko || (sname && contains_ci(sname, "hangul"))) {
+        fz_font *f = try_load_cjk_by_ordering(ctx, NULL, FZ_ADOBE_KOREA, serif, bold);
+        if (f) return f;
+    }
+
+#if defined(_WIN32)
+    // 2. Math / Symbols / Common Unicode fallback
+    if (sname && (contains_ci(sname, "math") || contains_ci(sname, "symbol") || contains_ci(sname, "common"))) {
+        fz_font *f = load_win_font(ctx, NULL, "seguisym.ttf", 0);
+        if (f) return f;
+        f = load_win_font(ctx, NULL, "cambria.ttc", 1);
+        if (f) return f;
+    }
+    // 3. Broad Unicode Western/Greek/Cyrillic/Hebrew/Arabic/Indic fallback
+    if (sname && (contains_ci(sname, "devanagari") || contains_ci(sname, "bengali") || contains_ci(sname, "tamil"))) {
+        fz_font *f = load_win_font(ctx, NULL, "Nirmala.ttf", 0);
+        if (f) return f;
+    }
+    if (serif) {
+        const char *fn = (bold && italic) ? "timesbi.ttf" : (bold ? "timesbd.ttf" : (italic ? "timesi.ttf" : "times.ttf"));
+        fz_font *f = load_win_font(ctx, NULL, fn, 0);
+        if (f) return f;
+    } else {
+        const char *fn = (bold && italic) ? "arialbi.ttf" : (bold ? "arialbd.ttf" : (italic ? "ariali.ttf" : "arial.ttf"));
+        fz_font *f = load_win_font(ctx, NULL, fn, 0);
+        if (f) return f;
+    }
+    return load_win_font(ctx, NULL, "segoeui.ttf", 0);
+#elif defined(__APPLE__)
+    static const FontCandidate kMacFallback[] = {
+        {"/System/Library/Fonts/Apple Symbols.ttf", 0},
+        {"/System/Library/Fonts/Supplemental/Arial Unicode.ttf", 0},
+        {"/System/Library/Fonts/Helvetica.ttc", 0},
+        {NULL, 0}
+    };
+    (void)italic;
+    return load_first_candidate(ctx, NULL, kMacFallback);
+#else
+    static const FontCandidate kLinFallback[] = {
+        {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0},
+        {"/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 0},
+        {"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
+        {NULL, 0}
+    };
+    (void)italic;
+    return load_first_candidate(ctx, NULL, kLinFallback);
+#endif
+}
+
 fz_context *zot_new_base_context(size_t max_store, void **locks_out) {
     zot_mutex_t *locks = (zot_mutex_t *)calloc(FZ_LOCK_MAX, sizeof(zot_mutex_t));
     if (!locks) return NULL;
@@ -71,6 +945,12 @@ fz_context *zot_new_base_context(size_t max_store, void **locks_out) {
         return NULL;
     }
     fz_set_warning_callback(ctx, silent_warning_cb, NULL);
+    fz_install_load_system_font_funcs(
+        ctx,
+        zot_load_system_font,
+        zot_load_system_cjk_font,
+        zot_load_system_fallback_font
+    );
     fz_try(ctx) {
         fz_register_document_handlers(ctx);
     }
@@ -272,13 +1152,14 @@ static inline void remap_rgb_float(
     *out_b = clamp01(base_b + db * chroma_scale);
 }
 
-/* Custom MuPDF filter device for invert_images == 0 (remaps text/vectors, keeps raster images intact) */
+/* Custom MuPDF filter device for invert_images == 0 (remaps text/vectors, keeps raster images & soft masks intact) */
 typedef struct {
     fz_device super;
     fz_device *inner;
     float bg[3];
     float fg[3];
     int is_dark;
+    int mask_depth;
 } theme_filter_device;
 
 static void map_fz_color(
@@ -314,6 +1195,10 @@ static void tf_drop_device(fz_context *ctx, fz_device *dev) {
 
 static void tf_fill_path(fz_context *ctx, fz_device *dev, const fz_path *path, int even_odd, fz_matrix ctm, fz_colorspace *cs, const float *color, float alpha, fz_color_params cp) {
     theme_filter_device *t = (theme_filter_device *)dev;
+    if (t->mask_depth > 0 || !cs || !color) {
+        fz_fill_path(ctx, t->inner, path, even_odd, ctm, cs, color, alpha, cp);
+        return;
+    }
     float mapped[3];
     map_fz_color(ctx, t, cs, color, cp, mapped);
     fz_fill_path(ctx, t->inner, path, even_odd, ctm, fz_device_rgb(ctx), mapped, alpha, cp);
@@ -321,6 +1206,10 @@ static void tf_fill_path(fz_context *ctx, fz_device *dev, const fz_path *path, i
 
 static void tf_stroke_path(fz_context *ctx, fz_device *dev, const fz_path *path, const fz_stroke_state *stroke, fz_matrix ctm, fz_colorspace *cs, const float *color, float alpha, fz_color_params cp) {
     theme_filter_device *t = (theme_filter_device *)dev;
+    if (t->mask_depth > 0 || !cs || !color) {
+        fz_stroke_path(ctx, t->inner, path, stroke, ctm, cs, color, alpha, cp);
+        return;
+    }
     float mapped[3];
     map_fz_color(ctx, t, cs, color, cp, mapped);
     fz_stroke_path(ctx, t->inner, path, stroke, ctm, fz_device_rgb(ctx), mapped, alpha, cp);
@@ -338,6 +1227,10 @@ static void tf_clip_stroke_path(fz_context *ctx, fz_device *dev, const fz_path *
 
 static void tf_fill_text(fz_context *ctx, fz_device *dev, const fz_text *text, fz_matrix ctm, fz_colorspace *cs, const float *color, float alpha, fz_color_params cp) {
     theme_filter_device *t = (theme_filter_device *)dev;
+    if (t->mask_depth > 0 || !cs || !color) {
+        fz_fill_text(ctx, t->inner, text, ctm, cs, color, alpha, cp);
+        return;
+    }
     float mapped[3];
     map_fz_color(ctx, t, cs, color, cp, mapped);
     fz_fill_text(ctx, t->inner, text, ctm, fz_device_rgb(ctx), mapped, alpha, cp);
@@ -345,6 +1238,10 @@ static void tf_fill_text(fz_context *ctx, fz_device *dev, const fz_text *text, f
 
 static void tf_stroke_text(fz_context *ctx, fz_device *dev, const fz_text *text, const fz_stroke_state *stroke, fz_matrix ctm, fz_colorspace *cs, const float *color, float alpha, fz_color_params cp) {
     theme_filter_device *t = (theme_filter_device *)dev;
+    if (t->mask_depth > 0 || !cs || !color) {
+        fz_stroke_text(ctx, t->inner, text, stroke, ctm, cs, color, alpha, cp);
+        return;
+    }
     float mapped[3];
     map_fz_color(ctx, t, cs, color, cp, mapped);
     fz_stroke_text(ctx, t->inner, text, stroke, ctm, fz_device_rgb(ctx), mapped, alpha, cp);
@@ -378,6 +1275,10 @@ static void tf_fill_image(fz_context *ctx, fz_device *dev, fz_image *img, fz_mat
 
 static void tf_fill_image_mask(fz_context *ctx, fz_device *dev, fz_image *img, fz_matrix ctm, fz_colorspace *cs, const float *color, float alpha, fz_color_params cp) {
     theme_filter_device *t = (theme_filter_device *)dev;
+    if (t->mask_depth > 0 || !cs || !color) {
+        fz_fill_image_mask(ctx, t->inner, img, ctm, cs, color, alpha, cp);
+        return;
+    }
     float mapped[3];
     map_fz_color(ctx, t, cs, color, cp, mapped);
     fz_fill_image_mask(ctx, t->inner, img, ctm, fz_device_rgb(ctx), mapped, alpha, cp);
@@ -395,12 +1296,14 @@ static void tf_pop_clip(fz_context *ctx, fz_device *dev) {
 
 static void tf_begin_mask(fz_context *ctx, fz_device *dev, fz_rect area, int luminosity, fz_colorspace *cs, const float *bc, fz_color_params cp) {
     theme_filter_device *t = (theme_filter_device *)dev;
+    t->mask_depth++;
     fz_begin_mask(ctx, t->inner, area, luminosity, cs, bc, cp);
 }
 
 static void tf_end_mask(fz_context *ctx, fz_device *dev, fz_function *fn) {
     theme_filter_device *t = (theme_filter_device *)dev;
     fz_end_mask_tr(ctx, t->inner, fn);
+    if (t->mask_depth > 0) t->mask_depth--;
 }
 
 static void tf_begin_group(fz_context *ctx, fz_device *dev, fz_rect area, fz_colorspace *cs, int isolated, int knockout, int blendmode, float alpha) {
@@ -585,8 +1488,11 @@ int zot_render_display_list(
         // fz_new_pixmap_with_bbox_and_data does NOT free out_rgba when fz_drop_pixmap runs.
         pix = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_rgb(ctx), bbox, NULL, 1, out_rgba);
 
-        int use_device_theme = theme && theme->enabled && !theme->invert_images;
-        int use_pixel_theme = theme && theme->enabled && theme->invert_images;
+        int theme_active = theme && theme->enabled &&
+                           !(theme->bg[0] == 255 && theme->bg[1] == 255 && theme->bg[2] == 255 &&
+                             theme->fg[0] == 0 && theme->fg[1] == 0 && theme->fg[2] == 0);
+        int use_device_theme = theme_active && !theme->invert_images;
+        int use_pixel_theme = theme_active && theme->invert_images;
 
         if (use_device_theme) {
             uint32_t *dst32 = (uint32_t *)pix->samples;
